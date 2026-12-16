@@ -33,6 +33,11 @@ convert_workers = 4
 # delivered, whatever this is set to.)
 keep_flac = false
 
+# Stop a run before starting another album once the output or work disk has
+# less than this many GB free. A stopped run resumes with `tidlr run` once
+# there is room. 0 disables the check.
+min_free_gb = 10
+
 # Show the live per-track download display during `run`/`sync` (the same one
 # `--album` shows). The display can only draw one album at a time, so turning it
 # on makes albums download SERIALLY, ignoring download_workers above — detail at

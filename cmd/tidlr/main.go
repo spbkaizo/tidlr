@@ -42,6 +42,7 @@ import (
 	"github.com/simonb/tidlr/internal/downloader"
 	"github.com/simonb/tidlr/internal/filing"
 	"github.com/simonb/tidlr/internal/genre"
+	"github.com/simonb/tidlr/internal/library"
 	"github.com/simonb/tidlr/internal/musicbrainz"
 	"github.com/simonb/tidlr/internal/organize"
 	"github.com/simonb/tidlr/internal/pipeline"
@@ -170,6 +171,7 @@ func main() {
 	limit := flag.Int("limit", 0, "retag: stop after this many albums (0 = all)")
 	days := flag.Int("days", 7, "report: how many days back to cover")
 	usb := flag.String("usb", "", "usb: mounted stick to fill with 192k MP3 copies of ADM releases (see -since)")
+	top := flag.Int("top", 0, "alltime: only scrape the N highest-ranked albums (0 = the whole chart)")
 	playlist := flag.String("playlist", "", "download a Tidal playlist by URL or UUID into <output>/playlist/<name>")
 	var album, track stringList
 	flag.Var(&album, "album", "download a Tidal album by URL or ID into <output>/<artist>/<album> (repeatable)")
@@ -289,6 +291,24 @@ func main() {
 			log.Fatalf("usb: give the mounted stick, e.g. tidlr -usb /Volumes/STICK -since 010126 usb")
 		}
 		mustUSB(ctx, cfg, *usb, sinceTime)
+	case "alltime":
+		mustAllTime(ctx, q, *top)
+	case "grab":
+		if *top <= 0 {
+			log.Fatalf("grab: say how far down the chart to go, e.g. tidlr --top 100 grab")
+		}
+		mustGrab(q, *top, *force)
+		mustRun(ctx, cfg, q, *force)
+	case "scan":
+		if flag.NArg() < 2 {
+			log.Fatalf("scan: give the music folder to scan, e.g. tidlr scan /Volumes/music/FLAC")
+		}
+		mustScan(q, flag.Arg(1))
+	case "usbfill":
+		if *usb == "" {
+			log.Fatalf("usbfill: give the mounted stick, e.g. tidlr -usb /mnt/alltime usbfill")
+		}
+		mustUSBFill(ctx, cfg, q, *usb, *top)
 	case "status":
 		mustStatus(q)
 	default:
@@ -326,7 +346,7 @@ func mustScrape(ctx context.Context, q *queue.Queue, since time.Time, force bool
 		log.Fatalf("scrape: %v", err)
 	}
 
-	added, err := q.Enqueue(releases, force)
+	added, err := q.EnqueueFirst(releases, force) // new albums jump any queued backlog
 	if err != nil {
 		log.Fatalf("enqueue: %v", err)
 	}
@@ -335,6 +355,88 @@ func mustScrape(ctx context.Context, q *queue.Queue, since time.Time, force bool
 	} else {
 		log.Printf("scraped %d releases since %s, %d enqueued", len(releases), since.Format("2006-01-02"), added)
 	}
+}
+
+// mustAllTime scrapes ADM's all-time chart (or its top N) and stores it, with
+// rank, score and blurb, in the alltime table. It downloads nothing.
+func mustAllTime(ctx context.Context, q *queue.Queue, top int) {
+	log.Printf("scraping the all-time chart (the whole chart takes ~5 minutes)...")
+	releases, err := adm.New().AllTime(ctx, top)
+	complete := err == nil && top <= 0
+	if err != nil {
+		if len(releases) == 0 {
+			log.Fatalf("scrape all-time chart: %v", err)
+		}
+		// Keep what we got: the walk is long and a late page failing should
+		// not throw away thousands of albums already scraped.
+		log.Printf("warning: all-time chart scrape stopped early: %v", err)
+	}
+	if err := q.SaveAllTime(releases, complete); err != nil {
+		log.Fatalf("saving all-time chart: %v", err)
+	}
+	total, have, err := q.AllTimeStats()
+	if err != nil {
+		log.Fatalf("all-time stats: %v", err)
+	}
+	log.Printf("saved %d all-time albums; the table now holds %d, %d of which are in your library",
+		len(releases), total, have)
+}
+
+// mustGrab queues the top N albums of the stored all-time chart, in rank order.
+// Albums already downloaded or owned are skipped by Enqueue.
+func mustGrab(q *queue.Queue, top int, force bool) {
+	chart, err := q.AllTime()
+	if err != nil {
+		log.Fatalf("reading all-time chart: %v", err)
+	}
+	if len(chart) == 0 {
+		log.Fatalf("the all-time chart is empty; run `tidlr alltime` first")
+	}
+	chart = chart[:min(top, len(chart))]
+	added, err := q.Enqueue(chart, force)
+	if err != nil {
+		log.Fatalf("enqueue: %v", err)
+	}
+	log.Printf("all-time top %d: %d queued, %d already have or queued", len(chart), added, len(chart)-added)
+}
+
+// mustScan indexes an existing music collection by folder name and records
+// which all-time chart albums it already holds, so they are never downloaded.
+func mustScan(q *queue.Queue, root string) {
+	log.Printf("scanning %s ...", root)
+	albums, err := library.Scan(root)
+	if err != nil {
+		log.Fatalf("scan: %v", err)
+	}
+	if len(albums) == 0 {
+		log.Fatalf("scan: no album folders found under %s", root)
+	}
+	chart, err := q.AllTime()
+	if err != nil {
+		log.Fatalf("reading all-time chart: %v", err)
+	}
+	if len(chart) == 0 {
+		log.Fatalf("the all-time chart is empty; run `tidlr alltime` first")
+	}
+	matches := library.MatchReleases(chart, albums)
+	owned := make([]queue.Owned, len(matches))
+	exact := 0
+	for i, m := range matches {
+		owned[i] = queue.Owned{ReviewID: m.ReviewID, Path: m.Path, Score: m.Score}
+		if m.Score == 1 {
+			exact++
+		}
+	}
+	if err := q.SaveOwned(owned); err != nil {
+		log.Fatalf("saving matches: %v", err)
+	}
+	total, have, err := q.AllTimeStats()
+	if err != nil {
+		log.Fatalf("all-time stats: %v", err)
+	}
+	log.Printf("found %d album folders; %d are on the all-time chart (%d exact, %d fuzzy)",
+		len(albums), len(matches), exact, len(matches)-exact)
+	log.Printf("you have %d of the %d all-time albums", have, total)
 }
 
 func mustRun(ctx context.Context, cfg config.Config, q *queue.Queue, force bool) {
@@ -364,9 +466,18 @@ func mustRun(ctx context.Context, cfg config.Config, q *queue.Queue, force bool)
 
 	dl := &downloader.Native{
 		Matcher:    &tidal.Matcher{Client: client},
-		Downloader: &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads},
+		Downloader: &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, TrackDelay: cfg.TrackDelay, AlbumDelay: cfg.AlbumDelay, AlbumDelayMax: cfg.AlbumDelayMax, Log: log.Default()},
 		Quality:    cfg.Quality,
 		BaseDir:    cfg.DownloadDir(),
+	}
+	if !force {
+		dl.Have = func(albumID int64) (string, bool) {
+			_, _, dir, ok, err := q.TidalDownload(albumID)
+			if err != nil {
+				log.Printf("warning: library lookup for Tidal album %d: %v; downloading anyway", albumID, err)
+			}
+			return dir, ok
+		}
 	}
 
 	// The live per-track display draws to a single terminal region, so it can
@@ -410,6 +521,8 @@ func mustRun(ctx context.Context, cfg config.Config, q *queue.Queue, force bool)
 		Downloader:         dl,
 		Converter:          conv,
 		DownloadWorkers:    downloadWorkers,
+		MinFreeBytes:       uint64(max(cfg.MinFreeGB, 0)) * 1e9,
+		FreeSpaceDirs:      freeSpaceDirs(cfg),
 		QuietDownloadStart: quietDownloadStart,
 		ConvertWorkers:     cfg.ConvertWorkers,
 		Force:              force,
@@ -709,7 +822,7 @@ func mustPlaylist(ctx context.Context, cfg config.Config, arg string) {
 	}
 
 	client := authedClient(ctx, cfg)
-	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, Log: log.Default()}
+	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, TrackDelay: cfg.TrackDelay, Log: log.Default()}
 
 	// Download into a scratch dir, then convert each track to ALAC in the final
 	// playlist directory.
@@ -762,7 +875,7 @@ func mustAlbum(ctx context.Context, cfg config.Config, arg string, force bool) {
 	// Check the library first: no point downloading if it can't be filed.
 	org := mustOrganizer(cfg, log.Default(), q)
 	client := authedClient(ctx, cfg)
-	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, Log: log.Default()}
+	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, TrackDelay: cfg.TrackDelay, Log: log.Default()}
 	conv := &convert.Converter{FFmpegBin: cfg.FFmpegBin, OutputDir: cfg.OutputDir, KeepFLAC: cfg.KeepFLAC}
 	scratch := filepath.Join(cfg.DownloadDir(), "album")
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
@@ -846,7 +959,7 @@ func downloadOneAlbum(ctx context.Context, cfg config.Config, dl *tidal.Download
 	}
 	os.RemoveAll(res.Dir)
 	if org != nil {
-		dest, err := org.Organize(ctx, organize.Album{Dir: out, Tidal: res.Album, Tracks: res.TrackList})
+		dest, err := organizeRetrying(ctx, org, organize.Album{Dir: out, Tidal: res.Album, Tracks: res.TrackList})
 		var rev *organize.ReviewError
 		switch {
 		case errors.As(err, &rev):
@@ -1047,6 +1160,16 @@ func mustFile(ctx context.Context, cfg config.Config, q *queue.Queue, args []str
 	}
 }
 
+// freeSpaceDirs are the disks min_free_gb watches: the output and work
+// folders, and the library when albums are filed there.
+func freeSpaceDirs(cfg config.Config) []string {
+	dirs := []string{cfg.OutputDir, cfg.WorkDir}
+	if cfg.LibraryDir != "" {
+		dirs = append(dirs, cfg.LibraryDir)
+	}
+	return dirs
+}
+
 // mustLibraryMounted exits when library_dir is set but its share is not
 // mounted (or not writable), returning the home folder used for the check.
 func mustLibraryMounted(cfg config.Config) string {
@@ -1082,7 +1205,7 @@ func mustTrack(ctx context.Context, cfg config.Config, arg string) {
 	}
 
 	client := authedClient(ctx, cfg)
-	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, Log: log.Default()}
+	dl := &tidal.Downloader{Client: client, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, TrackDelay: cfg.TrackDelay, Log: log.Default()}
 
 	scratch := filepath.Join(cfg.DownloadDir(), "track")
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
@@ -1240,4 +1363,31 @@ Examples:
   tidlr --force --album 540168117                  # re-download one we already have
   tidlr --track https://tidal.com/track/113302335  # download a single track
 `)
+}
+
+// albumOutageWaits are the pauses between tries when MusicBrainz is down while
+// filing an --album download (about three hours in all), so one outage does not
+// stop a long batch.
+var albumOutageWaits = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute,
+	30 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}
+
+// organizeRetrying files an album, waiting and trying again while MusicBrainz
+// is unavailable, as the queue pipeline does.
+func organizeRetrying(ctx context.Context, org interface {
+	Organize(context.Context, organize.Album) (string, error)
+}, a organize.Album) (string, error) {
+	dest, err := org.Organize(ctx, a)
+	for _, w := range albumOutageWaits {
+		if !errors.Is(err, musicbrainz.ErrUnavailable) {
+			break
+		}
+		log.Printf("waiting %s to retry filing: %v", w, err)
+		select {
+		case <-ctx.Done():
+			return dest, err
+		case <-time.After(w):
+		}
+		dest, err = org.Organize(ctx, a)
+	}
+	return dest, err
 }

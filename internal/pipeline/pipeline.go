@@ -10,8 +10,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/simonb/tidlr/internal/adm"
 	"github.com/simonb/tidlr/internal/convert"
@@ -40,6 +42,32 @@ var (
 	_ Organizer = (*organize.Organizer)(nil)
 )
 
+// defaultOutageWaits ride out a MusicBrainz outage of about six hours.
+var defaultOutageWaits = append([]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
+	slices.Repeat([]time.Duration{30 * time.Minute}, 11)...)
+
+// organize files an album, waiting and trying again while MusicBrainz is down.
+func (p *Pipeline) organize(ctx context.Context, a organize.Album) (string, error) {
+	dest, err := p.Organizer.Organize(ctx, a)
+	waits := p.OutageWaits
+	if waits == nil {
+		waits = defaultOutageWaits
+	}
+	for _, w := range waits {
+		if !errors.Is(err, musicbrainz.ErrUnavailable) || p.halted.Load() {
+			break
+		}
+		p.logf("waiting %s to retry: %v", w, err)
+		select {
+		case <-ctx.Done():
+			return dest, err
+		case <-time.After(w):
+		}
+		dest, err = p.Organizer.Organize(ctx, a)
+	}
+	return dest, err
+}
+
 // Pipeline processes queued albums.
 type Pipeline struct {
 	Queue      *queue.Queue
@@ -62,10 +90,23 @@ type Pipeline struct {
 	// an album found there, loosely matched by name, is skipped.
 	Force bool
 
+	// OutageWaits are the pauses between further tries when MusicBrainz is
+	// unavailable, before the run gives up. Nil means defaultOutageWaits;
+	// empty gives up at once.
+	OutageWaits []time.Duration
+
 	halted atomic.Bool // set when the library becomes unreachable
 	halt   sync.Once
 
+	// MinFreeBytes, if non-zero, stops workers from starting another album
+	// once any of FreeSpaceDirs has less than this much space available.
+	// Albums already in flight finish; the rest stay pending for a later run.
+	MinFreeBytes  uint64
+	FreeSpaceDirs []string
+
 	Log *log.Logger
+
+	lowOnce sync.Once
 }
 
 // Run drains all currently-pending items and returns when the queue has no more
@@ -97,7 +138,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 		go func() {
 			defer dlWG.Done()
 			for {
-				if ctx.Err() != nil || p.halted.Load() {
+				if ctx.Err() != nil || p.halted.Load() || p.lowOnSpace() {
 					return
 				}
 				item, err := p.Queue.ClaimPending(queue.StateDownloading)
@@ -150,6 +191,20 @@ func (p *Pipeline) runDownload(ctx context.Context, item queue.Item) (downloader
 			p.Queue.Skip(item.ReviewID, err)
 			return downloader.Result{}, false
 		}
+		var have downloader.ErrAlreadyHave
+		if errors.As(err, &have) {
+			// Already in the library under its Tidal id (e.g. via --album).
+			// Record it against this review id too so later scrapes skip it
+			// before even searching Tidal.
+			p.logf("skipped (already have): %s — %s at %s", item.Artist, item.Album, have.Dir)
+			if err := p.Queue.MarkDownloaded(item.ReviewID, item.Artist, item.Album, have.Dir); err != nil {
+				p.logf("mark downloaded: %v", err)
+			}
+			if err := p.Queue.SetState(item.ReviewID, queue.StateDone); err != nil {
+				p.logf("set done: %v", err)
+			}
+			return downloader.Result{}, false
+		}
 		p.logf("download failed: %s — %s: %v", item.Artist, item.Album, err)
 		p.Queue.Fail(item.ReviewID, err)
 		return downloader.Result{}, false
@@ -182,7 +237,7 @@ func (p *Pipeline) runConvert(ctx context.Context, item queue.Item, res download
 	removeEmptyParents(audioDir, 2) // <review id>/<artist>/<album>
 
 	if p.Organizer != nil {
-		dest, err := p.Organizer.Organize(ctx, organize.Album{Dir: out, Tidal: res.Album, Tracks: res.Tracks})
+		dest, err := p.organize(ctx, organize.Album{Dir: out, Tidal: res.Album, Tracks: res.Tracks})
 		if errors.Is(err, filing.ErrNotMounted) || errors.Is(err, musicbrainz.ErrUnavailable) {
 			// The library vanished, or MusicBrainz is down, mid-run: every
 			// album after this one would fail the same way. Stop starting
@@ -215,6 +270,12 @@ func (p *Pipeline) runConvert(ctx context.Context, item queue.Item, res download
 	if err := p.Queue.MarkDownloaded(item.ReviewID, item.Artist, item.Album, out); err != nil {
 		p.logf("mark downloaded: %v", err)
 	}
+	// And by Tidal id, so --album and other charts know we have it.
+	if res.TidalID != 0 {
+		if err := p.Queue.MarkTidalDownloaded(res.TidalID, item.Artist, item.Album, out); err != nil {
+			p.logf("mark tidal downloaded: %v", err)
+		}
+	}
 	if err := p.Queue.SetState(item.ReviewID, queue.StateDone); err != nil {
 		p.logf("set done: %v", err)
 	}
@@ -230,6 +291,25 @@ func removeEmptyParents(dir string, n int) {
 			return
 		}
 	}
+}
+
+// lowOnSpace reports whether a watched disk is below MinFreeBytes, logging it
+// once per run. A disk whose free space cannot be read is not held against it.
+func (p *Pipeline) lowOnSpace() bool {
+	if p.MinFreeBytes == 0 {
+		return false
+	}
+	for _, dir := range p.FreeSpaceDirs {
+		free, ok := freeBytes(dir)
+		if ok && free < p.MinFreeBytes {
+			p.lowOnce.Do(func() {
+				p.logf("stopping: only %.1f GB free on %s (min_free_gb is %.0f); pending albums stay queued for `tidlr run`",
+					float64(free)/1e9, dir, float64(p.MinFreeBytes)/1e9)
+			})
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pipeline) logf(format string, args ...any) {
