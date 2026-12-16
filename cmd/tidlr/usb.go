@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"github.com/simonb/tidlr/internal/adm"
@@ -129,14 +128,6 @@ func fillUSB(ctx context.Context, cfg config.Config, dest string, chart []adm.Re
 	if errors.Is(ctx.Err(), context.Canceled) {
 		log.Printf("usb: interrupted; rerun to resume")
 	}
-}
-
-func freeBytes(path string) (uint64, error) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return 0, err
-	}
-	return uint64(st.Bavail) * uint64(st.Bsize), nil
 }
 
 // copyTree copies the files of src (one flat album dir) into dst.
