@@ -28,6 +28,11 @@ type Release struct {
 	// Added is the date ADM added the album to its chart. Zero if unknown
 	// (the JustOut layout does not carry a date; the main chart does).
 	Added time.Time
+	// Score is ADM's aggregate rating out of 10. Zero if unknown (JustOut
+	// does not carry one; the charts do).
+	Score float64
+	// Blurb is ADM's one-line description of the album, from the charts.
+	Blurb string
 }
 
 // SearchQuery is the string handed to the Tidal search ("Artist Album").
@@ -170,12 +175,53 @@ func (c *Client) Since(ctx context.Context, since time.Time, maxPages int) ([]Re
 	return out, nil
 }
 
-// chartPage fetches and parses one page of the main chart, retrying a few
-// times on transient network errors so one slow page doesn't abort a long walk.
+// AllTimeURL is the all-time chart: every album ADM has rated, best first,
+// paginated via ?p=N. It uses the same div.album_info layout as the main chart.
+const AllTimeURL = "http://www.anydecentmusic.com/chart/AllTime.aspx"
+
+// AllTime walks the all-time chart in rank order and returns up to limit
+// releases (limit <= 0 means the whole chart), deduped by ReviewID. It stops at
+// the first page that is empty or adds nothing new, which guards against the
+// site serving its last page again for an out-of-range ?p=.
+func (c *Client) AllTime(ctx context.Context, limit int) ([]Release, error) {
+	seen := make(map[int]bool)
+	var out []Release
+
+	for page := 1; ; page++ {
+		releases, err := c.pageOf(ctx, AllTimeURL, page)
+		if err != nil {
+			return out, fmt.Errorf("page %d: %w", page, err)
+		}
+		added := 0
+		for _, r := range releases {
+			if seen[r.ReviewID] {
+				continue
+			}
+			seen[r.ReviewID] = true
+			out = append(out, r)
+			added++
+			if limit > 0 && len(out) >= limit {
+				return out, nil
+			}
+		}
+		if added == 0 {
+			return out, nil
+		}
+	}
+}
+
+// chartPage fetches and parses one page of the main chart.
 func (c *Client) chartPage(ctx context.Context, page int) ([]Release, error) {
-	url := HomeURL
+	return c.pageOf(ctx, HomeURL, page)
+}
+
+// pageOf fetches and parses one page of a paginated chart at base, retrying a
+// few times on transient network errors so one slow page doesn't abort a long
+// walk.
+func (c *Client) pageOf(ctx context.Context, base string, page int) ([]Release, error) {
+	url := base
 	if page > 1 {
-		url = fmt.Sprintf("%s?p=%d", HomeURL, page)
+		url = fmt.Sprintf("%s?p=%d", base, page)
 	}
 
 	const attempts = 3
@@ -239,12 +285,19 @@ func ParseChart(r io.Reader) ([]Release, error) {
 		seen[id] = true
 
 		added := parseAdded(info.Find("small").Text())
+		// The score sits beside album_info, in the enclosing album_detail.
+		score, _ := strconv.ParseFloat(strings.TrimSpace(
+			info.Closest("div.album_detail").Find("p.score").First().Text()), 64)
+		// The blurb is the <p> that is not the "Added" date.
+		blurb := info.Find("p").Not(":has(small)").First()
 		releases = append(releases, Release{
 			ReviewID:  id,
 			Artist:    artist,
 			Album:     album,
 			ReviewURL: absURL(href),
 			Added:     added,
+			Score:     score,
+			Blurb:     strings.TrimSpace(blurb.Text()),
 		})
 	})
 	return releases, nil

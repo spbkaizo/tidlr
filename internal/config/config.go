@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -32,6 +33,15 @@ type Config struct {
 	Quality string `toml:"quality"`
 	// DownloadThreads is the per-album concurrent track-download count.
 	DownloadThreads int `toml:"download_threads"`
+	// TrackDelay spaces out track downloads (e.g. "8s"), randomised to
+	// 50-150% per track. Zero (the default) downloads as fast as possible.
+	TrackDelay time.Duration `toml:"track_delay"`
+	// AlbumDelay and AlbumDelayMax space out albums: after one album finishes,
+	// the next waits a random time between the two (e.g. "60s" and "90s").
+	// AlbumDelayMax defaults to AlbumDelay. Zero AlbumDelay disables it. Meant
+	// for download_workers = 1.
+	AlbumDelay    time.Duration `toml:"album_delay"`
+	AlbumDelayMax time.Duration `toml:"album_delay_max"`
 
 	// DownloadWorkers is how many albums we download concurrently.
 	DownloadWorkers int `toml:"download_workers"`
@@ -41,6 +51,11 @@ type Config struct {
 	// KeepFLAC, when true, delivers the source FLACs into the output library
 	// alongside the ALAC files. Default false. (cover.jpg is always delivered.)
 	KeepFLAC bool `toml:"keep_flac"`
+
+	// MinFreeGB stops a run before starting another album once the output or
+	// work disk has less than this many GB free, so a big batch cannot fill
+	// the disk. 0 disables the check.
+	MinFreeGB int `toml:"min_free_gb"`
 
 	// Progress, when true (the default), renders the live per-track download
 	// display during `run`/`sync`, the same one `-album` shows. The display can
@@ -91,6 +106,7 @@ func Default() Config {
 		DownloadWorkers:    3,
 		ConvertWorkers:     4,
 		KeepFLAC:           false,
+		MinFreeGB:          10,
 		Progress:           true,
 		AtomicParsleyBin:   "AtomicParsley",
 		KeepArtistTogether: true,

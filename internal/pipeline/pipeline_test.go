@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -191,6 +192,7 @@ func TestRunStopsOnMusicBrainzOutage(t *testing.T) {
 		}
 		return nil
 	}
+	p.OutageWaits = []time.Duration{}
 	p.Organizer = &fakeOrganizer{organize: func(a organize.Album) (string, error) {
 		return "", fmt.Errorf("identify: %w", musicbrainz.ErrUnavailable)
 	}}
@@ -204,6 +206,23 @@ func TestRunStopsOnMusicBrainzOutage(t *testing.T) {
 	if ok, _ := p.Queue.IsDownloaded(100); ok {
 		t.Error("an album failed by the outage was recorded as downloaded")
 	}
+}
+
+func TestRunRetriesThroughMusicBrainzOutage(t *testing.T) {
+	p, _ := setup(t, "A")
+	p.OutageWaits = []time.Duration{time.Millisecond, time.Millisecond}
+	org := &fakeOrganizer{}
+	org.organize = func(a organize.Album) (string, error) {
+		if org.calls.Load() < 3 {
+			return "", fmt.Errorf("identify: %w", musicbrainz.ErrUnavailable)
+		}
+		return "/library/A", nil
+	}
+	p.Organizer = org
+	if err := p.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	wantStates(t, p.Queue, map[queue.State]int{queue.StateDone: 1})
 }
 
 func TestRemoveEmptyParents(t *testing.T) {
@@ -225,5 +244,25 @@ func TestRemoveEmptyParents(t *testing.T) {
 	}
 	if _, err := os.Stat(root); err != nil {
 		t.Errorf("scratch root went: %v", err)
+	}
+}
+
+func TestLowOnSpace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("free-space check is not implemented on Windows")
+	}
+	dir := t.TempDir()
+	if (&Pipeline{FreeSpaceDirs: []string{dir}}).lowOnSpace() {
+		t.Error("with no minimum set, never low on space")
+	}
+	if (&Pipeline{MinFreeBytes: 1, FreeSpaceDirs: []string{dir}}).lowOnSpace() {
+		t.Error("1 byte minimum reported as low on space")
+	}
+	if !(&Pipeline{MinFreeBytes: 1 << 62, FreeSpaceDirs: []string{dir}}).lowOnSpace() {
+		t.Error("4 EB minimum not reported as low on space")
+	}
+	// A path whose disk cannot be read is not held against the run.
+	if (&Pipeline{MinFreeBytes: 1 << 62, FreeSpaceDirs: []string{dir + "/missing"}}).lowOnSpace() {
+		t.Error("unreadable dir reported as low on space")
 	}
 }

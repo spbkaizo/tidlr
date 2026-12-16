@@ -5,6 +5,7 @@ package downloader
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/simonb/tidlr/internal/adm"
 	"github.com/simonb/tidlr/internal/tidal"
@@ -23,6 +24,9 @@ type Result struct {
 	// identify and tag the album afterwards.
 	Album  tidal.Album
 	Tracks []tidal.Track
+	// TidalID is the Tidal album id that was downloaded, so the caller can
+	// record it in the library alongside the ADM review id.
+	TidalID int64
 }
 
 // ErrNoMatch indicates the release could not be confidently matched to any
@@ -30,6 +34,18 @@ type Result struct {
 type ErrNoMatch struct{ Query string }
 
 func (e ErrNoMatch) Error() string { return "no confident Tidal match for " + e.Query }
+
+// ErrAlreadyHave indicates the release matched a Tidal album that is already in
+// the library (e.g. fetched earlier with --album). Callers should record it as
+// done without downloading it again.
+type ErrAlreadyHave struct {
+	TidalID int64
+	Dir     string // where the library says it lives
+}
+
+func (e ErrAlreadyHave) Error() string {
+	return fmt.Sprintf("Tidal album %d already in library at %s", e.TidalID, e.Dir)
+}
 
 // Downloader fetches a release's lossless audio to local disk.
 type Downloader interface {

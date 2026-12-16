@@ -125,6 +125,32 @@ func (q *Queue) migrate() error {
 			output_dir     TEXT NOT NULL DEFAULT '',
 			downloaded_at  TIMESTAMP NOT NULL
 		);
+
+		-- ADM's all-time chart as last scraped: reference data, not work.
+		-- rank is the chart position (1 = best); added is ADM's "Added" date,
+		-- NULL when the page did not give one.
+		CREATE TABLE IF NOT EXISTS alltime (
+			review_id   INTEGER PRIMARY KEY,
+			rank        INTEGER NOT NULL,
+			artist      TEXT NOT NULL,
+			album       TEXT NOT NULL,
+			review_url  TEXT NOT NULL,
+			score       REAL NOT NULL DEFAULT 0,
+			blurb       TEXT NOT NULL DEFAULT '',
+			added       DATE,
+			scraped_at  TIMESTAMP NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_alltime_rank ON alltime(rank);
+
+		-- ADM releases found in an existing local collection by folder name
+		-- (tidlr scan). Like downloads, a row here means "already have it".
+		-- score is the title similarity of the match (1 = identical).
+		CREATE TABLE IF NOT EXISTS owned (
+			review_id   INTEGER PRIMARY KEY,
+			path        TEXT NOT NULL,
+			score       REAL NOT NULL,
+			scanned_at  TIMESTAMP NOT NULL
+		);
 	`)
 	return err
 }
@@ -151,6 +177,108 @@ func (c Cache) Put(key string, value []byte) {
 	c.q.db.Exec(`INSERT INTO cache (ns, key, value, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(ns, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
 		c.ns, key, value, time.Now().UTC())
+}
+
+// SaveAllTime stores the all-time chart, ranked in the order given (first =
+// rank 1). Entries are upserted by review id. When complete is true the
+// releases are the whole chart, so rows that have dropped off it are deleted;
+// a partial scrape only upserts, so it never throws away good data.
+func (q *Queue) SaveAllTime(releases []adm.Release, complete bool) error {
+	tx, err := q.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	upsert, err := tx.Prepare(`
+		INSERT INTO alltime (review_id, rank, artist, album, review_url, score, blurb, added, scraped_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(review_id) DO UPDATE SET
+			rank=excluded.rank, artist=excluded.artist, album=excluded.album,
+			review_url=excluded.review_url, score=excluded.score, blurb=excluded.blurb,
+			added=excluded.added, scraped_at=excluded.scraped_at`)
+	if err != nil {
+		return err
+	}
+	defer upsert.Close()
+
+	now := time.Now().UTC()
+	for i, r := range releases {
+		var added any
+		if !r.Added.IsZero() {
+			added = r.Added.Format("2006-01-02")
+		}
+		if _, err := upsert.Exec(r.ReviewID, i+1, r.Artist, r.Album, r.ReviewURL, r.Score, r.Blurb, added, now); err != nil {
+			return err
+		}
+	}
+	if complete {
+		if _, err := tx.Exec(`DELETE FROM alltime WHERE scraped_at < ?`, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AllTime returns the stored all-time chart in rank order.
+func (q *Queue) AllTime() ([]adm.Release, error) {
+	rows, err := q.db.Query(`SELECT review_id, artist, album, review_url, score, blurb FROM alltime ORDER BY rank`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []adm.Release
+	for rows.Next() {
+		var r adm.Release
+		if err := rows.Scan(&r.ReviewID, &r.Artist, &r.Album, &r.ReviewURL, &r.Score, &r.Blurb); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// AllTimeStats summarises the stored all-time chart: how many albums it holds
+// and how many of those we already have, downloaded or owned.
+func (q *Queue) AllTimeStats() (total, have int, err error) {
+	err = q.db.QueryRow(`
+		SELECT COUNT(*), COALESCE(SUM(d.review_id IS NOT NULL OR o.review_id IS NOT NULL), 0)
+		FROM alltime a
+		LEFT JOIN downloads d ON d.review_id = a.review_id
+		LEFT JOIN owned o ON o.review_id = a.review_id`).Scan(&total, &have)
+	return total, have, err
+}
+
+// Owned is an ADM release found in the local collection.
+type Owned struct {
+	ReviewID int
+	Path     string
+	Score    float64
+}
+
+// SaveOwned replaces the owned table with the result of a fresh scan, so
+// albums since deleted from disk stop counting as owned.
+func (q *Queue) SaveOwned(owned []Owned) error {
+	tx, err := q.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM owned`); err != nil {
+		return err
+	}
+	insert, err := tx.Prepare(`INSERT INTO owned (review_id, path, score, scanned_at) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	now := time.Now().UTC()
+	for _, o := range owned {
+		if _, err := insert.Exec(o.ReviewID, o.Path, o.Score, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // IsDownloaded reports whether an album (by ADM ReviewID) is already recorded
@@ -236,6 +364,18 @@ func (q *Queue) MarkTidalDownloaded(albumID int64, artist, album, outputDir stri
 // an already-downloaded release is re-enqueued as pending (its queue row is
 // reset), causing a re-download that overwrites the existing files.
 func (q *Queue) Enqueue(releases []adm.Release, force bool) (int, error) {
+	return q.enqueue(releases, force, time.Now().UTC())
+}
+
+// EnqueueFirst is Enqueue for releases that should be worked before anything
+// already queued (e.g. new ADM albums ahead of a long all-time grab): their
+// rows are dated ten years back, so ClaimPending takes them first, still in
+// the order given.
+func (q *Queue) EnqueueFirst(releases []adm.Release, force bool) (int, error) {
+	return q.enqueue(releases, force, time.Now().UTC().AddDate(-10, 0, 0))
+}
+
+func (q *Queue) enqueue(releases []adm.Release, force bool, now time.Time) (int, error) {
 	tx, err := q.db.Begin()
 	if err != nil {
 		return 0, err
@@ -258,19 +398,23 @@ func (q *Queue) Enqueue(releases []adm.Release, force bool) (int, error) {
 	}
 	defer reset.Close()
 
-	now := time.Now().UTC()
 	added := 0
-	for _, r := range releases {
+	for i, r := range releases {
+		// ClaimPending takes the oldest created_at first. Stagger each row by a
+		// microsecond so a batch is worked in the order given (e.g. chart rank)
+		// rather than by review id.
+		at := now.Add(time.Duration(i) * time.Microsecond)
 		if !force {
 			var have int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM downloads WHERE review_id=?`, r.ReviewID).Scan(&have); err != nil {
+			if err := tx.QueryRow(`SELECT (SELECT COUNT(*) FROM downloads WHERE review_id=?) +
+				(SELECT COUNT(*) FROM owned WHERE review_id=?)`, r.ReviewID, r.ReviewID).Scan(&have); err != nil {
 				return added, err
 			}
 			if have > 0 {
 				continue // already in the library; skip
 			}
 		}
-		res, err := insert.Exec(r.ReviewID, r.Artist, r.Album, r.ReviewURL, StatePending, now, now)
+		res, err := insert.Exec(r.ReviewID, r.Artist, r.Album, r.ReviewURL, StatePending, at, at)
 		if err != nil {
 			return added, err
 		}
@@ -278,7 +422,7 @@ func (q *Queue) Enqueue(releases []adm.Release, force bool) (int, error) {
 			added++
 		} else if force {
 			// Row already existed; force it back to pending to re-run.
-			if _, err := reset.Exec(StatePending, now, r.ReviewID); err != nil {
+			if _, err := reset.Exec(StatePending, at, r.ReviewID); err != nil {
 				return added, err
 			}
 			added++

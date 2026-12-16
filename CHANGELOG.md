@@ -48,6 +48,20 @@ All notable changes to `tidlr` are documented here. This project adheres to
 - tidlr exits before downloading when `library_dir` isn't mounted or
   writable, including a dropped share whose mount point is left behind as a
   local folder, and stops mid-run if the share disappears.
+- **`min_free_gb`** (default 10): a run stops before starting another album
+  once the output or work disk has less than this much free space. Albums not
+  yet started stay queued for the next `tidlr run`. Set 0 to disable.
+- The pipeline skips an album whose matched Tidal album id is already in the
+  library, so an album fetched earlier with `--album` is not downloaded again.
+
+### Changed
+
+- `-album` waits out a MusicBrainz outage (up to about three hours) instead of
+  stopping the batch.
+- Queued albums are now worked in the order they were enqueued rather than by
+  review id.
+- Albums downloaded by `sync`/`run` are now also recorded by Tidal album id, so
+  a later `--album` of the same album is skipped.
 
 ## [1.9.0] — 2026-09-18
 

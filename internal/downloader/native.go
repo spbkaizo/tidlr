@@ -29,6 +29,11 @@ type Native struct {
 	// and a second concurrent album would interleave rows into the same
 	// display. The pipeline enforces that; see cmd/tidlr.
 	Progress AlbumProgress
+
+	// Have, if set, reports whether a Tidal album id is already in the library
+	// and where. A hit short-circuits the download with ErrAlreadyHave, so an
+	// album fetched earlier by --album is not fetched again from a chart.
+	Have func(albumID int64) (dir string, ok bool)
 }
 
 // AlbumProgress renders a live display for one album download. Begin is called
@@ -46,6 +51,12 @@ func (n *Native) Download(ctx context.Context, r adm.Release) (Result, error) {
 			return Result{}, ErrNoMatch{Query: r.SearchQuery()}
 		}
 		return Result{}, fmt.Errorf("matching %q: %w", r.SearchQuery(), err)
+	}
+
+	if n.Have != nil {
+		if dir, ok := n.Have(m.ID); ok {
+			return Result{}, ErrAlreadyHave{TidalID: m.ID, Dir: dir}
+		}
 	}
 
 	// Isolate each album in its own scratch dir keyed by ReviewID.
@@ -76,5 +87,5 @@ func (n *Native) Download(ctx context.Context, r adm.Release) (Result, error) {
 
 	// m.Lossless (the edition's capability) and the actual delivered format
 	// should agree; trust the downloader's observation of what landed on disk.
-	return Result{AudioDir: res.Dir, Lossless: res.Lossless, Album: res.Album, Tracks: res.TrackList}, nil
+	return Result{AudioDir: res.Dir, Lossless: res.Lossless, Album: res.Album, Tracks: res.TrackList, TidalID: m.ID}, nil
 }

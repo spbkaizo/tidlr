@@ -384,3 +384,112 @@ func TestActivitySince(t *testing.T) {
 		t.Errorf("activity after now: %+v", later)
 	}
 }
+
+func TestClaimPendingFollowsEnqueueOrder(t *testing.T) {
+	q := newTestQueue(t)
+
+	// Chart rank order, deliberately not review-id order.
+	ranked := []adm.Release{
+		{ReviewID: 7071, Artist: "A", Album: "First", ReviewURL: "u"},
+		{ReviewID: 11368, Artist: "B", Album: "Second", ReviewURL: "u"},
+		{ReviewID: 4717, Artist: "C", Album: "Third", ReviewURL: "u"},
+	}
+	if _, err := q.Enqueue(ranked, false); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	for _, want := range ranked {
+		it, err := q.ClaimPending(StateDownloading)
+		if err != nil || it == nil {
+			t.Fatalf("ClaimPending = %v, %v", it, err)
+		}
+		if it.ReviewID != want.ReviewID {
+			t.Fatalf("claimed %d, want %d", it.ReviewID, want.ReviewID)
+		}
+	}
+}
+
+func TestSaveAllTime(t *testing.T) {
+	q := newTestQueue(t)
+
+	chart := []adm.Release{
+		{ReviewID: 7071, Artist: "Kendrick Lamar", Album: "To Pimp A Butterfly", ReviewURL: "u", Score: 9.3},
+		{ReviewID: 11368, Artist: "Fiona Apple", Album: "Fetch The Bolt Cutters", ReviewURL: "u", Score: 9.2},
+		{ReviewID: 4717, Artist: "Frank Ocean", Album: "Channel Orange", ReviewURL: "u", Score: 8.9},
+	}
+	if err := q.SaveAllTime(chart, true); err != nil {
+		t.Fatalf("SaveAllTime: %v", err)
+	}
+	if err := q.MarkDownloaded(11368, "Fiona Apple", "Fetch The Bolt Cutters", "/x"); err != nil {
+		t.Fatalf("MarkDownloaded: %v", err)
+	}
+	if total, have, err := q.AllTimeStats(); err != nil || total != 3 || have != 1 {
+		t.Fatalf("AllTimeStats = %d, %d, %v; want 3, 1", total, have, err)
+	}
+
+	// A partial scrape keeps rows it did not see.
+	if err := q.SaveAllTime(chart[:1], false); err != nil {
+		t.Fatalf("partial SaveAllTime: %v", err)
+	}
+	if total, _, _ := q.AllTimeStats(); total != 3 {
+		t.Fatalf("after partial save total = %d, want 3", total)
+	}
+
+	// A complete scrape re-ranks and drops albums no longer on the chart.
+	if err := q.SaveAllTime([]adm.Release{chart[2], chart[0]}, true); err != nil {
+		t.Fatalf("complete SaveAllTime: %v", err)
+	}
+	if total, _, _ := q.AllTimeStats(); total != 2 {
+		t.Fatalf("after complete save total = %d, want 2", total)
+	}
+	var rank int
+	if err := q.db.QueryRow(`SELECT rank FROM alltime WHERE review_id = 4717`).Scan(&rank); err != nil || rank != 1 {
+		t.Fatalf("Frank Ocean rank = %d, %v; want 1", rank, err)
+	}
+}
+
+func TestOwnedSkipsEnqueueAndCountsAsHave(t *testing.T) {
+	q := newTestQueue(t)
+
+	if err := q.SaveAllTime(sample, true); err != nil {
+		t.Fatalf("SaveAllTime: %v", err)
+	}
+	if err := q.SaveOwned([]Owned{{ReviewID: 1, Path: "/music/A - 2001 - One", Score: 1}}); err != nil {
+		t.Fatalf("SaveOwned: %v", err)
+	}
+	// Downloaded and owned at once still counts once.
+	if err := q.MarkDownloaded(1, "A", "One", "/x"); err != nil {
+		t.Fatalf("MarkDownloaded: %v", err)
+	}
+	if total, have, err := q.AllTimeStats(); err != nil || total != 2 || have != 1 {
+		t.Fatalf("AllTimeStats = %d, %d, %v; want 2, 1", total, have, err)
+	}
+	if err := q.SaveOwned([]Owned{{ReviewID: 2, Path: "/music/B - 2002 - Two", Score: 1}}); err != nil {
+		t.Fatalf("SaveOwned: %v", err)
+	}
+	if _, have, _ := q.AllTimeStats(); have != 2 {
+		t.Fatalf("have = %d, want 2", have)
+	}
+
+	// A fresh scan replaces the old one: only 2 is owned now, so 2 is skipped.
+	n, err := q.Enqueue([]adm.Release{{ReviewID: 2, Artist: "B", Album: "Two", ReviewURL: "u2"}}, false)
+	if err != nil || n != 0 {
+		t.Fatalf("Enqueue owned = %d, %v; want 0", n, err)
+	}
+	if n, _ := q.Enqueue([]adm.Release{{ReviewID: 2, Artist: "B", Album: "Two", ReviewURL: "u2"}}, true); n != 1 {
+		t.Fatalf("Enqueue owned with force = %d, want 1", n)
+	}
+}
+
+func TestEnqueueFirstJumpsQueue(t *testing.T) {
+	q := newTestQueue(t)
+	if _, err := q.Enqueue([]adm.Release{{ReviewID: 1, Artist: "a", Album: "old", ReviewURL: "u"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.EnqueueFirst([]adm.Release{{ReviewID: 2, Artist: "b", Album: "new", ReviewURL: "u"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	it, err := q.ClaimPending(StateDownloading)
+	if err != nil || it == nil || it.ReviewID != 2 {
+		t.Fatalf("claimed %+v, %v; want review 2 first", it, err)
+	}
+}

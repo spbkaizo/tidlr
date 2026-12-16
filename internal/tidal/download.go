@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
@@ -57,6 +58,18 @@ type Downloader struct {
 	Threads   int         // concurrent track downloads (default 4)
 	Log       *log.Logger // optional; used to report per-track skips
 
+	// TrackDelay, if set, spaces out track starts: each track waits until at
+	// least TrackDelay (randomised to 50-150%) after the previous one began,
+	// across every album sharing this Downloader. It trades throughput for a
+	// steadier, less bursty request pattern.
+	TrackDelay time.Duration
+
+	// AlbumDelay, if set, makes each album wait a random AlbumDelay to
+	// AlbumDelayMax (default AlbumDelay) after the previous album finished.
+	// The first album starts at once. Intended for a single album worker.
+	AlbumDelay    time.Duration
+	AlbumDelayMax time.Duration
+
 	// OnAlbumStart, if set, is called once by DownloadAlbum after the track
 	// list is fetched, with the total number of tracks in the album.
 	OnAlbumStart func(totalTracks int)
@@ -70,6 +83,69 @@ type Downloader struct {
 
 	once   sync.Once
 	fetchC *http.Client // long-timeout client for streaming track bodies
+
+	paceMu   sync.Mutex
+	nextPace time.Time // earliest start for the next track when TrackDelay is set
+
+	albumMu   sync.Mutex
+	lastAlbum time.Time // when the previous album finished
+}
+
+// albumGap blocks until the AlbumDelay since the previous album has passed,
+// and returns a func to call when this album finishes.
+func (d *Downloader) albumGap(ctx context.Context) (done func(), err error) {
+	done = func() {
+		d.albumMu.Lock()
+		d.lastAlbum = time.Now()
+		d.albumMu.Unlock()
+	}
+	if d.AlbumDelay <= 0 {
+		return done, nil
+	}
+	d.albumMu.Lock()
+	last := d.lastAlbum
+	d.albumMu.Unlock()
+	if last.IsZero() {
+		return done, nil
+	}
+	hi := d.AlbumDelayMax
+	if hi < d.AlbumDelay {
+		hi = d.AlbumDelay
+	}
+	gap := d.AlbumDelay + time.Duration(rand.Int64N(int64(hi-d.AlbumDelay)+1))
+	if d.Log != nil {
+		d.Log.Printf("waiting %s before the next album", gap.Round(time.Second))
+	}
+	select {
+	case <-ctx.Done():
+		return done, ctx.Err()
+	case <-time.After(time.Until(last.Add(gap))):
+		return done, nil
+	}
+}
+
+// pace blocks until this track may start under TrackDelay. Slots are reserved
+// under the lock, so concurrent tracks queue up one TrackDelay apart.
+func (d *Downloader) pace(ctx context.Context) error {
+	if d.TrackDelay <= 0 {
+		return nil
+	}
+	d.paceMu.Lock()
+	now := time.Now()
+	start := d.nextPace
+	if start.Before(now) {
+		start = now
+	}
+	gap := d.TrackDelay/2 + time.Duration(rand.Int64N(int64(d.TrackDelay)+1))
+	d.nextPace = start.Add(gap)
+	d.paceMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Until(start)):
+		return nil
+	}
 }
 
 // fetchClient returns an HTTP client for streaming track/segment bodies. Unlike
@@ -88,6 +164,12 @@ func (d *Downloader) fetchClient() *http.Client {
 // (low|normal|high|max). lossless reports whether the delivered tracks are FLAC.
 func (d *Downloader) DownloadAlbum(ctx context.Context, albumID int64, quality, destDir string) (DownloadResult, error) {
 	apiQuality := APIQuality(quality)
+
+	finished, err := d.albumGap(ctx)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	defer finished()
 
 	album, err := d.Client.GetAlbum(ctx, albumID)
 	if err != nil {
@@ -489,6 +571,9 @@ func albumTrackMeta(tr Track, album Album) trackMeta {
 // onSegment is non-nil, it is called after each segment is fetched with
 // (segments done, total segments) so callers can render live progress.
 func (d *Downloader) downloadTrack(ctx context.Context, tr Track, meta trackMeta, apiQuality, destDir string, onSegment func(done, total int)) (bool, error) {
+	if err := d.pace(ctx); err != nil {
+		return false, err
+	}
 	ts, err := d.Client.GetTrackStream(ctx, tr.ID, apiQuality)
 	if err != nil {
 		return false, err

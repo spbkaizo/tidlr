@@ -54,7 +54,7 @@ func fillUSB(ctx context.Context, cfg config.Config, dest string, chart []adm.Re
 	scratch := filepath.Join(cfg.DownloadDir(), "usbfill")
 	dl := &downloader.Native{
 		Matcher:    &tidal.Matcher{Client: tclient},
-		Downloader: &tidal.Downloader{Client: tclient, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads},
+		Downloader: &tidal.Downloader{Client: tclient, FFmpegBin: cfg.FFmpegBin, Threads: cfg.DownloadThreads, TrackDelay: cfg.TrackDelay},
 		Quality:    cfg.Quality,
 		BaseDir:    scratch,
 	}
