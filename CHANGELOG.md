@@ -5,6 +5,8 @@ All notable changes to `tidlr` are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-16
+
 ### Added
 
 - **USB mode** (`tidlr -usb DIR [-since DATE] usb`). Fills a mounted stick
