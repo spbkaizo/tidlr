@@ -5,6 +5,8 @@ All notable changes to `tidlr` are documented here. This project adheres to
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-17
+
 ### Added
 
 - `tidlr -partial file DIR RELEASE` files an album that has tracks missing
