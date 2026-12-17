@@ -53,3 +53,33 @@ func TestLeadingInt(t *testing.T) {
 		}
 	}
 }
+
+// TestFileAsPartial files an album with its first track missing: the rest are
+// matched to the release by track number.
+func TestFileAsPartial(t *testing.T) {
+	a := downloaded(t, "440082667")
+	files, _ := filepath.Glob(filepath.Join(a.Dir, "*.m4a"))
+	os.Remove(files[0])
+	o := organizer(t)
+	if _, err := o.FileAs(context.Background(), a.Dir, "2b637090-036e-4f86-8183-e1be856e1421"); err == nil {
+		t.Fatal("FileAs accepted an album with a track missing")
+	}
+	dest, err := o.FileAsPartial(context.Background(), a.Dir, "2b637090-036e-4f86-8183-e1be856e1421")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "01 - Trinidad.m4a")); err == nil {
+		t.Error("the missing track appeared")
+	}
+	got, _ := filepath.Glob(filepath.Join(dest, "*.m4a"))
+	if len(got) != len(files)-1 {
+		t.Fatalf("filed %d tracks, want %d", len(got), len(files)-1)
+	}
+	tags, err := o.Tagger.Read(context.Background(), filepath.Join(dest, "02 - "+strings.TrimPrefix(strings.SplitN(filepath.Base(files[1]), " - ", 2)[1], "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tags["trkn"] == "" || !strings.HasPrefix(tags["trkn"], "2") {
+		t.Errorf("track 2 tagged as %q", tags["trkn"])
+	}
+}
