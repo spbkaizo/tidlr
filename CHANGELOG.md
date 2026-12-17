@@ -5,6 +5,13 @@ All notable changes to `tidlr` are documented here. This project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- `tidlr -partial file DIR RELEASE` files an album that has tracks missing
+  (ones Tidal lists but will not serve). Each file is matched to the release's
+  track by disc and track number (from its tags, or its file name), and the
+  log names the tracks that were not there.
+
 ## [1.10.0] — 2026-12-16
 
 ### Added

@@ -167,6 +167,7 @@ func main() {
 	force := flag.Bool("force", false, "re-download albums already in the library, overwriting files")
 	since := flag.String("since", "", "scrape all albums added on/after this date (DDMMYY or DD/MM/YYYY)")
 	skipped := flag.Bool("skipped", false, "retry: also requeue albums not found on Tidal")
+	partial := flag.Bool("partial", false, "file: accept an album with tracks missing, matching files to the release by disc and track number")
 	apply := flag.Bool("apply", false, "retag: make the changes (default is a dry run)")
 	limit := flag.Int("limit", 0, "retag: stop after this many albums (0 = all)")
 	days := flag.Int("days", 7, "report: how many days back to cover")
@@ -283,7 +284,7 @@ func main() {
 	case "retag":
 		mustRetag(ctx, cfg, q, flag.Args(), *apply, *limit)
 	case "file":
-		mustFile(ctx, cfg, q, flag.Args())
+		mustFile(ctx, cfg, q, flag.Args(), *partial)
 	case "report":
 		mustReport(q, cfg.LibraryDir, *days)
 	case "usb":
@@ -1120,7 +1121,7 @@ var mbidRe = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 
 // mustFile files an album held for review (or any album folder) as the
 // MusicBrainz release the user identified, and marks its queue item done.
-func mustFile(ctx context.Context, cfg config.Config, q *queue.Queue, args []string) {
+func mustFile(ctx context.Context, cfg config.Config, q *queue.Queue, args []string, partial bool) {
 	if len(args) != 2 {
 		log.Fatalf("usage: tidlr file DIR RELEASE  (RELEASE: MusicBrainz release id or URL)")
 	}
@@ -1137,7 +1138,11 @@ func mustFile(ctx context.Context, cfg config.Config, q *queue.Queue, args []str
 	}
 	mustLibraryMounted(cfg)
 	org := mustOrganizer(cfg, log.Default(), q)
-	dest, err := org.FileAs(ctx, dir, mbid)
+	fileAs := org.FileAs
+	if partial {
+		fileAs = org.FileAsPartial
+	}
+	dest, err := fileAs(ctx, dir, mbid)
 	if err != nil {
 		log.Fatalf("file: %v", err)
 	}
@@ -1326,7 +1331,9 @@ Commands:
             Dry run unless -apply; -limit N stops after N albums
   file DIR RELEASE  File an album held for review as the MusicBrainz release
             you choose (its id or musicbrainz.org/release/... URL): tags it
-            and moves it into library_dir like any new album
+            and moves it into library_dir like any new album. With -partial
+            the album may have tracks missing (Tidal lists but will not serve
+            some): files are matched to the release by track number
   report    What happened in the last -days days (default 7): albums filed,
             held for review, not found on Tidal, and failed
   status    Show queue state counts, and albums held for review

@@ -142,7 +142,7 @@ func (o *Organizer) Organize(ctx context.Context, a Album) (string, error) {
 			ReplayGain: tr.ReplayGain, Peak: tr.Peak,
 		}
 	}
-	dest, err := o.file(ctx, r, a.Dir, files, sources)
+	dest, err := o.file(ctx, r, a.Dir, files, sources, nil)
 	var hold *holdError
 	if errors.As(err, &hold) {
 		return o.review(a, hold.reason)
@@ -279,7 +279,10 @@ func (e *holdError) Error() string { return e.reason }
 // MusicBrainz doesn't have (ISRC, copyright, ReplayGain), per track. Errors
 // the album itself causes are *holdError; dir is left as it was on any error
 // short of a part-tagged album.
-func (o *Organizer) file(ctx context.Context, r musicbrainz.Release, dir string, files []string, sources []tagger.Source) (string, error) {
+// file tags, names and places files as release r's tracks. Files go to the
+// release's tracks in order, or, when slots is not nil, file i goes to the
+// release's track slots[i] (for an album with tracks missing).
+func (o *Organizer) file(ctx context.Context, r musicbrainz.Release, dir string, files []string, sources []tagger.Source, slots []int) (string, error) {
 	o.sweepTagTemps(dir)
 	g := o.genre(ctx, r)
 	o.logf("genre: %s (%s)", orUnknown(g.Grouping), strings.Join(g.Genres, ", "))
@@ -317,7 +320,11 @@ func (o *Organizer) file(ctx context.Context, r musicbrainz.Release, dir string,
 
 	var moves []filing.Move
 	for i, f := range files {
-		tags, err := tagger.FromRelease(r, i, g, sources[i])
+		slot := i
+		if slots != nil {
+			slot = slots[i]
+		}
+		tags, err := tagger.FromRelease(r, slot, g, sources[i])
 		if err != nil {
 			return "", &holdError{err.Error()}
 		}
